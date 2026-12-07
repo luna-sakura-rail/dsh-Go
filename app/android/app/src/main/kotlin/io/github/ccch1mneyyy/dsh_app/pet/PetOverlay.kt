@@ -59,7 +59,9 @@ import io.github.ccch1mneyyy.dsh_app.shortcuts.EntryActivity
 import io.github.ccch1mneyyy.dsh_app.voice.WavRecorder
 import java.util.Calendar
 import java.util.IdentityHashMap
+import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
 import kotlin.math.abs
 import kotlin.math.roundToInt
 import kotlin.random.Random
@@ -97,6 +99,8 @@ internal object PetOverlay {
     private const val TAP_HINTS = 3
     private const val K_SIDE = "dockSide"
     private const val K_Y = "dockY"
+    private const val K_ROAM = "roam"
+    private const val ROAM_INTERVAL_MS = 6_500L
     private const val EDGE_DP = 8f
     /** Her float leans on the side this close: its window is already just what she draws. */
     private const val HUG_DP = 2f
@@ -117,6 +121,7 @@ internal object PetOverlay {
     /** 问一句's bar: as wide as there is room beside the pet, within these. */
     private const val ASK_MIN_DP = 240f
     private const val ASK_MAX_DP = 360f
+    private const val ASK_COMPANION_MAX_DP = 384f
     /** Less than this much recording is nothing heard (the composer's rule, 0.3 s at 16 kHz). */
     private const val MIN_WAV_BYTES = 44 + 9_600
     /** A recording held this long without the system silencing it is a real one. */
@@ -166,6 +171,12 @@ internal object PetOverlay {
     private var systemShown = true
     private var companionResident = false
     private var companionName = "Companion"
+    private var companionEmotion = "happy"
+    private var roamEnabled = false
+    private var peekInFlight = false
+    private var peekRequest = 0L
+    private var browseStateListener: (() -> Unit)? = null
+    private var fxView: BubbleBurstView? = null
     private var companionBubble: PetBubble? = null
     private var companionDisplayedId: String? = null
     /** The reply the body has already reacted to: once per reply, when the stage could take it. */
@@ -223,6 +234,7 @@ internal object PetOverlay {
             if (prefs.getString(K_SIDE, null) == "left") Side.LEFT else Side.RIGHT,
             prefs.getFloat(K_Y, Dock.DEFAULT.yFraction),
         )
+        roamEnabled = prefs.getBoolean(K_ROAM, false)
         if (MainActivity.inForeground) started = 1
         (app as? Application)?.registerActivityLifecycleCallbacks(lifecycle)
         val filter = IntentFilter().apply {
@@ -264,6 +276,8 @@ internal object PetOverlay {
         pendingSettings = false
         pendingVoice = false
         returnAsk = false
+        peekInFlight = false
+        peekRequest++
         voiceHandoff++
         answerState.reset()
         askDraftState.resetProducer()
@@ -345,6 +359,7 @@ internal object PetOverlay {
     fun companionLine(id: String?, text: String?, emotion: String?, speaking: Boolean): Boolean {
         if (!companionResident || machine.appForeground || capture.inFlight || petView?.isAttachedToWindow != true ||
             !systemShown || !interactive()) return false
+        if (!emotion.isNullOrBlank()) companionEmotion = CompanionBrowsePolicy.normalizeEmotion(emotion)
         // One bubble per reply: a streaming reply's later words go into the bubble already out.
         val key = "companion:${id.orEmpty()}"
         // Her chat is open: what she says goes into it, in place as it grows, instead of a bubble.
@@ -352,6 +367,7 @@ internal object PetOverlay {
         if (chat != null) {
             val said = PetPush.cleanLines(text, AskTarget.MAX_RECENT_TEXT) ?: return false
             chat.herLine(key, said)
+            chat.setBrowseState(currentBrowseState())
             askPet?.let { growAsk(chat, it) }
             react(id, emotion, said.length, speaking)
             return true
@@ -447,6 +463,31 @@ internal object PetOverlay {
             else -> return original
         }
         return original.copy(text = words)
+    }
+
+    /**
+     * Temporarily hides floating chat/bubble windows during an explicit MediaProjection peek
+     * so OCR reads the underlying post rather than our own chat card. Always paired with `false`
+     * in a `finally` block by the caller.
+     */
+    fun setCaptureHidden(hidden: Boolean) {
+        if (!initialized) return
+        val vis = if (hidden) View.INVISIBLE else View.VISIBLE
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            askView?.visibility = vis
+            bubbleView?.visibility = vis
+            return
+        }
+        val done = CountDownLatch(1)
+        main.post {
+            try {
+                askView?.visibility = vis
+                bubbleView?.visibility = vis
+            } finally {
+                done.countDown()
+            }
+        }
+        try { done.await(150, TimeUnit.MILLISECONDS) } catch (_: InterruptedException) {}
     }
 
     private fun openCompanion() = openIntent(Intent(app, MainActivity::class.java)
@@ -575,11 +616,13 @@ internal object PetOverlay {
             Visibility.PAUSED -> {
                 petView?.cancelInteraction()
                 stopLoop()
+                stopRoam()
                 stopCompanion()
                 // What held her out is gone with the screen: decide again, so the service can go.
                 val held = menuView != null || askView != null
                 dismissMenu()
                 removeAsk()
+                removeFx()
                 if (held) main.post(evaluateRunnable)
             }
             Visibility.SHOWN -> {
@@ -598,6 +641,7 @@ internal object PetOverlay {
                         companionBubble ?: companionWords(d.bubble)
                     tuck(bubble, t)
                     showBubble(bubble)
+                    scheduleRoam()
                     if (returnAsk) {
                         returnAsk = false
                         main.post { if (!machine.appForeground && alive(petTicket)) showAsk(askFresh, askCompanion) }
@@ -1151,9 +1195,11 @@ internal object PetOverlay {
         if (initialized) app.getSystemService(NotificationManager::class.java)?.cancel(NOTICE_ID)
         slideAnim?.cancel()
         slideAnim = null
+        stopRoam()
         dismissMenu()
         removeAsk()
         removeBubble()
+        removeFx()
         removeTarget()
         petView?.let { remove(it) }
         petView = null
@@ -1329,6 +1375,7 @@ internal object PetOverlay {
             dragStart = restPos(v, p)
             dropAt = dragStart
             dragging = true
+            stopRoam()
             setDimmed(false)
             machine.onTouch(now())
             dismissMenu()
@@ -2045,6 +2092,7 @@ internal object PetOverlay {
     private fun showAsk(fresh: Boolean, companion: Boolean = companionResident && !fresh) {
         if (capture.inFlight || !interactive() || (companion && !companionResident)) return
         removeAsk()
+        stopRoam()
         val ctx = hostContext ?: return
         val pv = petView ?: return
         val f = loaded?.frames ?: return
@@ -2061,7 +2109,8 @@ internal object PetOverlay {
         view.input.setText(askDraft)
         view.setState(problem = true, sending = askDraftState.sending)
         view.input.setSelection(view.input.length())
-        view.setTarget(null, switchShown = false, on = fresh)
+        view.setTarget(if (companion) companionName else null, switchShown = false, on = fresh)
+        if (companion) view.setBrowseState(currentBrowseState())
         val area = safeArea()
         val gap = ctx.dp(8f)
         val margin = edge(ctx)
@@ -2071,15 +2120,20 @@ internal object PetOverlay {
         // Her float's window is just what she draws, so the bar sits right beside her; the pixel
         // pet's keeps clear of every frame it may play.
         val pet = if (pv.companionGeometry != null) body else ScreenRect(at.x + pv.reach.left, body.top, at.x + pv.reach.right, body.bottom)
-        val w = AskPlace.width(pet, dock.side, area, gap, margin, ctx.dp(ASK_MIN_DP), ctx.dp(ASK_MAX_DP))
+        val maxDp = if (companion) ASK_COMPANION_MAX_DP else ASK_MAX_DP
+        val w = AskPlace.width(pet, dock.side, area, gap, margin, ctx.dp(ASK_MIN_DP), ctx.dp(maxDp))
         // The card is placed; its window is the card and the shadow round it.
         val s = view.shadePx
         val (_, h) = view.measureFor(w + 2 * s)
         val pos = AskPlace.beside(pet, dock.side, w, h - 2 * s, area, gap, margin)
         // The one window that takes focus, and only while it is open: the keyboard needs it.
+        // Companion browse-along card keeps the keyboard down until the user taps the input box,
+        // so posts stay visible and quick chips (瞄眼屏幕 / 陪刷中 / 视觉|OCR) are immediately tappable.
+        val imeState = if (companion) WindowManager.LayoutParams.SOFT_INPUT_STATE_UNCHANGED
+            else WindowManager.LayoutParams.SOFT_INPUT_STATE_ALWAYS_VISIBLE
         val params = baseParams(w + 2 * s, WindowManager.LayoutParams.WRAP_CONTENT, WindowManager.LayoutParams.FLAG_WATCH_OUTSIDE_TOUCH).apply {
             flags = flags and WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE.inv()
-            softInputMode = WindowManager.LayoutParams.SOFT_INPUT_STATE_ALWAYS_VISIBLE or WindowManager.LayoutParams.SOFT_INPUT_ADJUST_NOTHING
+            softInputMode = imeState or WindowManager.LayoutParams.SOFT_INPUT_ADJUST_NOTHING
             x = pos.x - s
             y = pos.y - s
         }
@@ -2095,14 +2149,27 @@ internal object PetOverlay {
         askPet = pet
         askH = h
         askY = params.y
+        if (companion) {
+            val listener: () -> Unit = {
+                main.post {
+                    if (askView === view && askCompanion) {
+                        view.setBrowseState(currentBrowseState())
+                    }
+                }
+            }
+            browseStateListener = listener
+            CompanionScreenBridge.addListener(app, listener)
+        }
         dismissMenu()
         removeBubble()
         if (animationsOn()) {
             view.alpha = 0f
             view.animate().alpha(1f).setDuration(150).setInterpolator(easing).start()
         }
-        view.input.requestFocus()
-        view.post { if (askView === view) view.context.getSystemService(InputMethodManager::class.java)?.showSoftInput(view.input, 0) }
+        if (!companion) {
+            view.input.requestFocus()
+            view.post { if (askView === view) view.context.getSystemService(InputMethodManager::class.java)?.showSoftInput(view.input, 0) }
+        }
         evaluate()
         val request = ++askRequest
         callDart(if (companion) "companionAskTarget" else "askTarget", mapOf("fresh" to fresh)) { raw ->
@@ -2186,6 +2253,187 @@ internal object PetOverlay {
             openCompanion()
             evaluate()
         }
+
+        override fun onBubbleMode() {
+            if (!alive(ticket)) return
+            machine.onTouch(now())
+            removeAsk()
+            evaluate()
+        }
+
+        override fun onPeekScreen() {
+            if (!alive(ticket)) return
+            machine.onTouch(now())
+            peekCompanionScreen(ticket)
+        }
+
+        override fun onToggleWatch() {
+            if (!alive(ticket)) return
+            machine.onTouch(now())
+            val view = askView ?: return
+            val watching = CompanionScreenBridge.toggleLiveWatch(app)
+            val state = currentBrowseState()
+            view.setBrowseState(state)
+            if (watching && !state.canReadScreen) {
+                view.setStatus(AppStrings.get(app, R.string.pet_companion_peek_permission))
+            } else {
+                view.setStatus(null)
+            }
+            askPet?.let { growAsk(view, it) }
+        }
+
+        override fun onToggleVision() {
+            if (!alive(ticket)) return
+            machine.onTouch(now())
+            val view = askView ?: return
+            val currentlyVision = CompanionBrowsePolicy.effectiveMode(currentBrowseState()) == CompanionBrowseMode.VISION
+            val result = CompanionScreenBridge.setVisionMode(app, !currentlyVision)
+            val (msgRes, isErr) = when (result) {
+                "vision" -> R.string.pet_companion_switched_vision to false
+                "ocr" -> R.string.pet_companion_switched_ocr to false
+                CompanionBrowsePolicy.BLOCK_UNSUPPORTED_OS -> R.string.pet_companion_vision_need_os to true
+                CompanionBrowsePolicy.BLOCK_NEEDS_ACCESSIBILITY -> R.string.pet_companion_vision_need_a11y to true
+                CompanionBrowsePolicy.BLOCK_NEEDS_MODEL -> R.string.pet_companion_vision_need_model to true
+                else -> R.string.pet_companion_peek_failed to true
+            }
+            view.setBrowseState(currentBrowseState())
+            view.setStatus(AppStrings.get(app, msgRes), error = isErr)
+            askPet?.let { growAsk(view, it) }
+        }
+
+        override fun onToggleRoam() {
+            if (!alive(ticket)) return
+            machine.onTouch(now())
+            roamEnabled = !roamEnabled
+            prefs.edit().putBoolean(K_ROAM, roamEnabled).apply()
+            val view = askView ?: return
+            view.setBrowseState(currentBrowseState())
+            if (roamEnabled) {
+                companionView?.tap(0.5f, 0.45f) ?: react("tapRight", loop = false)
+            } else {
+                stopRoam()
+            }
+        }
+
+        override fun onBlowBubbles() {
+            if (!alive(ticket)) return
+            machine.onTouch(now())
+            playBubbleBurst()
+            companionView?.tap(0.5f, 0.45f) ?: react("tapRight", loop = false)
+        }
+    }
+
+    private fun currentBrowseState(): CompanionBrowseState = CompanionBrowseState.fromMap(
+        CompanionScreenBridge.companionCardState(app),
+        emotion = companionEmotion,
+        roaming = roamEnabled,
+        peeking = peekInFlight,
+    )
+
+    private fun peekCompanionScreen(ticket: OverlayWindowOwner.Ticket) {
+        val view = askView ?: return
+        if (peekInFlight || !askCompanion) return
+        peekInFlight = true
+        val req = ++peekRequest
+        view.setBrowseState(currentBrowseState())
+        view.setStatus(AppStrings.get(app, R.string.pet_companion_peeking))
+        askPet?.let { growAsk(view, it) }
+        callDart("companionScreenPeek", null) { raw ->
+            if (req != peekRequest) return@callDart
+            peekInFlight = false
+            val r = raw as? Map<*, *>
+            val ok = r?.get("ok") == true
+            (r?.get("emotion") as? String)?.takeIf { it.isNotBlank() }?.let {
+                companionEmotion = CompanionBrowsePolicy.normalizeEmotion(it)
+            }
+            if (!alive(ticket) || askView !== view) return@callDart
+            view.setBrowseState(currentBrowseState())
+            if (ok) {
+                view.setStatus(null)
+            } else {
+                view.stopTypingIndicator()
+                val reason = r?.get("reason") as? String
+                val msgRes = when (reason) {
+                    "protected" -> R.string.pet_companion_peek_protected
+                    "projection_required", "usage_access_required", "permission_required" ->
+                        R.string.pet_companion_peek_permission
+                    "no_model" -> R.string.pet_companion_peek_no_model
+                    "busy", "phone_busy" -> R.string.pet_companion_peek_busy
+                    else -> R.string.pet_companion_peek_failed
+                }
+                view.setStatus(AppStrings.get(app, msgRes), error = true)
+            }
+            askPet?.let { growAsk(view, it) }
+        }
+    }
+
+    // ---- 跑屏互动 & 吹泡泡 ----------------------------------------------------------------------
+
+    private val roamRunnable = Runnable { performRoamStep() }
+
+    private fun scheduleRoam() {
+        main.removeCallbacks(roamRunnable)
+        if (!roamEnabled || !companionResident || dragging || dimmed || askView != null ||
+            menuView != null || capture.inFlight || !systemShown || !interactive() || !animationsOn()
+        ) return
+        main.postDelayed(roamRunnable, ROAM_INTERVAL_MS)
+    }
+
+    private fun stopRoam() {
+        main.removeCallbacks(roamRunnable)
+    }
+
+    private fun performRoamStep() {
+        if (!roamEnabled || !companionResident || dragging || dimmed || askView != null ||
+            menuView != null || capture.inFlight || !systemShown || !interactive() || !animationsOn()
+        ) return
+        val v = petView ?: return
+        val p = petParams ?: return
+        if (tucking.tucked || companionBubble != null || bubbleView != null) {
+            scheduleRoam()
+            return
+        }
+        val area = safeArea()
+        dock = CompanionRoamPlanner.nextDock(dock)
+        prefs.edit().putString(K_SIDE, if (dock.side == Side.LEFT) "left" else "right").putFloat(K_Y, dock.yFraction).apply()
+        val dest = dockedRest(v, area)
+        slide(v, p, dest) {
+            scheduleRoam()
+        }
+    }
+
+    private fun playBubbleBurst() {
+        val ctx = hostContext ?: return
+        val pv = petView ?: return
+        val pp = petParams ?: return
+        val manager = wm ?: return
+        removeFx()
+        val ticket = windows.claim(OverlayWindowOwner.Role.FX) ?: return
+        val w = ctx.dp(BubbleBurstView.WIDTH_DP)
+        val h = ctx.dp(BubbleBurstView.HEIGHT_DP)
+        val area = safeArea()
+        val petCenterX = pp.x + pv.width / 2
+        val petCenterY = pp.y + pv.height / 2
+        val x = (petCenterX - w / 2).coerceIn(area.left, (area.screenW - area.right - w).coerceAtLeast(area.left))
+        val y = (petCenterY - h * 2 / 3).coerceIn(area.top, (area.screenH - area.bottom - h).coerceAtLeast(area.top))
+        val view = BubbleBurstView(ctx, motion = animationsOn()) {
+            if (alive(ticket)) removeFx()
+        }
+        val params = baseParams(w, h, WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE).apply {
+            this.x = x
+            this.y = y
+        }
+        try {
+            if (!installWindow(ticket, view, manager, params)) return
+            fxView = view
+        } catch (e: Exception) {
+            Log.w(TAG, "bubble fx add failed", e)
+        }
+    }
+
+    private fun removeFx() {
+        fxView?.let { remove(it) }
+        fxView = null
     }
 
     /** Above the keyboard while it covers the bar, back in place once it goes. */
@@ -2288,6 +2536,12 @@ internal object PetOverlay {
 
     private fun removeAsk() {
         askRequest++
+        peekRequest++
+        peekInFlight = false
+        browseStateListener?.let {
+            CompanionScreenBridge.removeListener(app, it)
+            browseStateListener = null
+        }
         stopRecording()
         askView?.let { v ->
             askDraft = v.input.text?.toString() ?: askDraft

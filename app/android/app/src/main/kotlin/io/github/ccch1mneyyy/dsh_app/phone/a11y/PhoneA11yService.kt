@@ -57,8 +57,9 @@ class PhoneA11yService : AccessibilityService() {
         private set
 
     internal fun companionScreenSample(control: io.github.ccch1mneyyy.dsh_app.phone.PhoneControl,
-        excluded: Set<String>, current: () -> Boolean, sampleId: String, image: Boolean = false): Map<String, Any?> =
-        companionScreens?.sample(control, excluded, current, sampleId, image) ?: mapOf("status" to "disconnected")
+        excluded: Set<String>, current: () -> Boolean, sampleId: String, image: Boolean = false,
+        force: Boolean = false): Map<String, Any?> =
+        companionScreens?.sample(control, excluded, current, sampleId, image, force) ?: mapOf("status" to "disconnected")
 
     internal fun companionScreenFinish(sampleId: String) { companionScreens?.finish(sampleId) }
 

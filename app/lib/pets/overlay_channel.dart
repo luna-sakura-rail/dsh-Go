@@ -395,6 +395,7 @@ class PetOverlayChannel {
           final legacy = await _actions?.call(const MethodCall('askTarget', {'fresh': false}));
           return {...target, 'voice': legacy is Map ? legacy['voice'] : 'off'};
         case 'companionAsk':
+        case 'companionScreenPeek':
           return _companionActions?.call(call);
         case 'status':
           final args = call.arguments;

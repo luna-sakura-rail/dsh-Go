@@ -20,7 +20,7 @@ import java.util.concurrent.CopyOnWriteArrayList
 import org.json.JSONObject
 
 private class ScreenSampleLease(val id: String, val generation: Long, val at: Long,
-    val packageName: String, val accessibility: PhoneA11yService?) {
+    val packageName: String, val accessibility: PhoneA11yService?, val oneShot: Boolean = false) {
     // ScreenSettings reads and writes this under its quota lock.
     var countWhenShown = false
 }
@@ -157,21 +157,24 @@ class CompanionScreenBridge(context: Context, private val control: PhoneControl,
             return if (pkg == null) status("unknown_application")
                 else status("active") + mapOf("package_name" to pkg)
         }
-        if (args != null && args.isNotEmpty() && (args.keys.any { it !in setOf("image", "generation") } ||
-            args["image"] !is Boolean)) return status("invalid_arguments")
+        if (args != null && args.isNotEmpty() && (args.keys.any { it !in setOf("image", "generation", "force") } ||
+            (args.containsKey("image") && args["image"] !is Boolean) ||
+            (args.containsKey("force") && args["force"] !is Boolean))) return status("invalid_arguments")
         val image = args?.get("image") == true
+        val force = args?.get("force") == true
         val requestedGeneration = args?.get("generation")
         if (image && ((requestedGeneration as? Number)?.toLong() != generation ||
             requestedGeneration !is Int && requestedGeneration !is Long)) return status("stale")
         if (image && (!shared.visionEnabled || shared.visionSelection == null || shared.visionHost == null))
             return status("image_not_enabled")
-        if (!live()) return status("inactive")
+        fun sampleLive() = if (force) !closed && shared.residentActive(owner) && !control.isLocked() else live()
+        if (!sampleLive()) return status("inactive")
         val sampleId = UUID.randomUUID().toString()
         latest = null
         val service = PhoneA11yService.instance
-        val result = if (service != null) service.companionScreenSample(control, shared.excluded, ::live, sampleId, image)
-            else CompanionScreenProjectionService.sample(app, control, shared.excluded, ::live, sampleId)
-        if (!live()) return status("inactive")
+        val result = if (service != null) service.companionScreenSample(control, shared.excluded, ::sampleLive, sampleId, image, force)
+            else CompanionScreenProjectionService.sample(app, control, shared.excluded, ::sampleLive, sampleId, force)
+        if (!sampleLive()) return status("inactive")
         if (result["status"] != "observed") {
             if (result["status"] in setOf("projection_required", "usage_access_required")) {
                 main.post { if (!closed) shared.silence("permission_required", generation) }
@@ -179,7 +182,7 @@ class CompanionScreenBridge(context: Context, private val control: PhoneControl,
             return result
         }
         val pkg = result["package_name"] as? String ?: return status("unknown_application")
-        val lease = ScreenSampleLease(sampleId, generation, System.currentTimeMillis(), pkg, service)
+        val lease = ScreenSampleLease(sampleId, generation, System.currentTimeMillis(), pkg, service, oneShot = force)
         latest = lease
         val observedAt = (result["observed_at_ms"] as Number).toLong()
         main.post { if (!closed) shared.observed(observedAt, generation) }
@@ -191,8 +194,9 @@ class CompanionScreenBridge(context: Context, private val control: PhoneControl,
 
     private fun current(lease: ScreenSampleLease): Boolean {
         val now = System.currentTimeMillis()
+        val allowed = if (lease.oneShot) shared.residentActive(owner, lease.generation) else shared.active(owner, lease.generation)
         return !closed && latest === lease && now >= lease.at && now - lease.at <= 60000 &&
-            shared.active(owner, lease.generation) && !control.isLocked()
+            allowed && !control.isLocked()
     }
 
     private fun resume() {
@@ -239,6 +243,75 @@ class CompanionScreenBridge(context: Context, private val control: PhoneControl,
             if (PhoneA11yService.isConnected()) return
             if (shared.active(shared.generation)) shared.requestCapture() else shared.wantCapture()
         }
+
+        /** Snapshot for the floating browse-along chat card (dual Vision / OCR + watching pills). */
+        fun companionCardState(context: Context): Map<String, Any?> {
+            val shared = settings(context)
+            val snap = shared.snapshot()
+            val a11y = PhoneA11yService.isConnected()
+            val os = Build.VERSION.SDK_INT in 34..37
+            val mutedUntil = (snap["muted_until_ms"] as? Number)?.toLong() ?: 0L
+            return snap + mapOf(
+                "watching" to (shared.enabled && mutedUntil <= System.currentTimeMillis()),
+                "vision_configured" to (shared.visionSelection != null && shared.visionHost != null),
+                "accessibility" to a11y,
+                "image_capture_supported" to (a11y && os),
+                "image_capture_os" to os,
+                "projection_active" to CompanionScreenProjectionService.running,
+            )
+        }
+
+        /**
+         * One-tap 「陪刷中」 toggle from the floating companion card:
+         * - when actively watching, pauses screen watching;
+         * - when off or muted, turns on live browse-along watching (defaulting to Vision if ready
+         *   and the user has not explicitly picked OCR saver), and requests projection when needed.
+         */
+        fun toggleLiveWatch(context: Context): Boolean {
+            val shared = settings(context)
+            if (shared.isActivelyWatching()) {
+                shared.pause()
+                return false
+            }
+            val args = mapOf(
+                "enabled" to true,
+                "frequency" to "live",
+            )
+            if (!shared.configure(args)) return false
+            shared.unmute()
+            if (!PhoneA11yService.isConnected()) {
+                if (shared.active(shared.generation)) shared.requestCapture() else shared.wantCapture()
+            }
+            return true
+        }
+
+        /**
+         * Switches between Vision mode ([vision] = true) and token-saving OCR mode (false).
+         * Returns `"vision"`, `"ocr"`, or one of [io.github.ccch1mneyyy.dsh_app.pet.CompanionBrowsePolicy] block codes.
+         */
+        fun setVisionMode(context: Context, vision: Boolean): String {
+            val shared = settings(context)
+            if (!vision) {
+                shared.configure(mapOf("vision_enabled" to false))
+                return "ocr"
+            }
+            val block = io.github.ccch1mneyyy.dsh_app.pet.CompanionBrowsePolicy.visionEnableBlock(
+                imageCaptureOs = Build.VERSION.SDK_INT in 34..37,
+                accessibility = PhoneA11yService.isConnected(),
+                visionConfigured = shared.visionSelection != null && shared.visionHost != null,
+            )
+            if (block != null) return block
+            return if (shared.configure(mapOf("vision_enabled" to true))) "vision" else "error"
+        }
+
+        fun addListener(context: Context, listener: () -> Unit) {
+            settings(context).listeners.add(listener)
+        }
+
+        fun removeListener(context: Context, listener: () -> Unit) {
+            settings(context).listeners.remove(listener)
+        }
+
         internal fun generation(context: Context): Long = settings(context).captureGeneration
         internal fun captureAllowed(context: Context, generation: Long): Boolean = settings(context).captureActive(generation)
         internal fun changed(context: Context) = settings(context).signal()
@@ -264,6 +337,8 @@ private class ScreenSettings(private val app: Context) {
     @Volatile var enabled = prefs.getBoolean("enabled", false)
         private set
     @Volatile var visionEnabled = prefs.getBoolean("vision_enabled", false)
+        private set
+    @Volatile var visionPreferenceExplicit = prefs.getBoolean("vision_preference_explicit", false)
         private set
     @Volatile var visionSelection = readVisionSelection(prefs.getString("vision_selection", null))
         private set
@@ -339,6 +414,14 @@ private class ScreenSettings(private val app: Context) {
         residentOwner === owner && active(epoch)
     }
 
+    fun residentActive(owner: Any, epoch: Long? = null): Boolean = synchronized(lock) {
+        residentOwner === owner && (epoch == null || epoch == generation)
+    }
+
+    fun isActivelyWatching(): Boolean = synchronized(lock) {
+        enabled && System.currentTimeMillis() >= mutedUntil
+    }
+
     fun active(epoch: Long): Boolean = synchronized(lock) {
         residentOwner != null && enabled && epoch == generation && System.currentTimeMillis() >= mutedUntil
     }
@@ -360,10 +443,13 @@ private class ScreenSettings(private val app: Context) {
             if (args.keys.any { it !in setOf("op", "enabled", "frequency", "excluded_packages", "serious_per_hour",
                     "vision_enabled", "vision_selection", "vision_host") }) return false
             val on = args["enabled"] ?: enabled
-            val pictures = args["vision_enabled"] ?: visionEnabled
+            val explicitVision = args.containsKey("vision_enabled")
             val selected = if (args.containsKey("vision_selection"))
                 readVisionSelection(args["vision_selection"]) ?: return false else visionSelection
             val host = args["vision_host"] ?: visionHost
+            val autoDefaultVision = !explicitVision && !visionPreferenceExplicit &&
+                selected != null && host != null && Build.VERSION.SDK_INT in 34..37
+            val pictures = if (explicitVision) args["vision_enabled"] else if (autoDefaultVision) true else visionEnabled
             val mode = args["frequency"] ?: frequency
             val apps = args["excluded_packages"] ?: excluded.toList()
             val limit = args["serious_per_hour"] ?: seriousPerHour
@@ -372,13 +458,15 @@ private class ScreenSettings(private val app: Context) {
                 apps.any { it !is String || it.isBlank() } || limit !is Int || limit !in 0..60) return false
             val packages = apps.map { it as String }.toSet()
             val selectedHost = host as String?
+            val nextExplicit = visionPreferenceExplicit || explicitVision
             val saved = prefs.edit().putBoolean("enabled", on).putString("frequency", mode as String)
-                .putBoolean("vision_enabled", pictures).putString("vision_selection", selected?.let { JSONObject(it).toString() })
+                .putBoolean("vision_enabled", pictures).putBoolean("vision_preference_explicit", nextExplicit)
+                .putString("vision_selection", selected?.let { JSONObject(it).toString() })
                 .putString("vision_host", selectedHost)
                 .putStringSet("excluded_packages", packages).putInt("serious_per_hour", limit).commit()
             if (!saved) { enabled = false; generation++; captureGeneration++; return@synchronized false }
             if (enabled != on) captureGeneration++
-            visionEnabled = pictures; visionSelection = selected; visionHost = selectedHost
+            visionEnabled = pictures; visionPreferenceExplicit = nextExplicit; visionSelection = selected; visionHost = selectedHost
             enabled = on; frequency = mode; excluded = packages; seriousPerHour = limit; generation++
             true
         }

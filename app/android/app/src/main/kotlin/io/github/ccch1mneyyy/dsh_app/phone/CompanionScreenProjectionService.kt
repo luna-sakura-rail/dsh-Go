@@ -255,7 +255,8 @@ class CompanionScreenProjectionService : Service() {
     }
 
     /** Called only from PhonePlugin's existing worker, not from the UI thread. */
-    private fun read(control: PhoneControl, excluded: Set<String>, current: () -> Boolean, sampleId: String): Map<String, Any?> =
+    private fun read(control: PhoneControl, excluded: Set<String>, current: () -> Boolean, sampleId: String,
+                     force: Boolean = false): Map<String, Any?> =
         synchronized(sampleLock) {
             validation = null
             if (Looper.myLooper() == Looper.getMainLooper()) return@synchronized status("worker_required")
@@ -268,11 +269,21 @@ class CompanionScreenProjectionService : Service() {
             fun blocked(reason: String) = mapOf("status" to reason, "package_name" to app.packageName)
             if (!permitted(control, excluded, app.packageName)) return@synchronized blocked("protected")
             val now = SystemClock.uptimeMillis()
-            if (lastSampleAt != Long.MIN_VALUE && now >= lastSampleAt && now - lastSampleAt < 2000)
+            if (!force && lastSampleAt != Long.MIN_VALUE && now >= lastSampleAt && now - lastSampleAt < 2000)
                 return@synchronized blocked("unchanged")
             val epoch = ocr.enabledEpoch() ?: return@synchronized blocked("ocr_unavailable")
-            val frame = try { frame(app, now) } catch (_: Exception) { null }
-                ?: return@synchronized status("capture_unavailable")
+            val frame = if (force) {
+                // Temporarily hide our own floating chat card so MediaProjection captures the post underneath.
+                io.github.ccch1mneyyy.dsh_app.pet.PetOverlay.setCaptureHidden(true)
+                try {
+                    try { Thread.sleep(140) } catch (_: InterruptedException) {}
+                    try { frame(app, SystemClock.uptimeMillis(), force = true) } catch (_: Exception) { null }
+                } finally {
+                    io.github.ccch1mneyyy.dsh_app.pet.PetOverlay.setCaptureHidden(false)
+                }
+            } else {
+                try { frame(app, now, force = false) } catch (_: Exception) { null }
+            } ?: return@synchronized status("capture_unavailable")
             val bitmap = frame.bitmap ?: return@synchronized blocked("unchanged")
             // The shared OCR callback polls frequently. Keep its cancellation
             // check cheap; query actual foreground identity on either side of
@@ -309,12 +320,12 @@ class CompanionScreenProjectionService : Service() {
             } finally { bitmap.recycle() }
         }
 
-    private fun frame(app: AppIdentity, now: Long): Frame? = synchronized(frameLock) {
+    private fun frame(app: AppIdentity, now: Long, force: Boolean = false): Frame? = synchronized(frameLock) {
         val image = latestImage ?: return@synchronized null
         if (imageAt < app.at || !visible || !defaultDisplayScope) return@synchronized null
         val grid = grid(image)
         if (blank(grid)) return@synchronized null
-        val due = changes.changed(grid, now, sampledEpoch != frameEpoch || sampledApp != app)
+        val due = force || changes.changed(grid, now, sampledEpoch != frameEpoch || sampledApp != app)
         Frame(frameEpoch, grid, if (due) bitmap(image) else null)
     }
 
@@ -438,9 +449,9 @@ class CompanionScreenProjectionService : Service() {
         }
 
         fun sample(context: Context, control: PhoneControl, excluded: Set<String>,
-                   current: () -> Boolean, sampleId: String): Map<String, Any?> =
+                   current: () -> Boolean, sampleId: String, force: Boolean = false): Map<String, Any?> =
             instance?.takeIf { it.applicationContext.packageName == context.applicationContext.packageName }
-                ?.read(control, excluded, current, sampleId) ?: status("projection_required")
+                ?.read(control, excluded, current, sampleId, force) ?: status("projection_required")
 
         fun finish(context: Context, sampleId: String) {
             instance?.takeIf { it.applicationContext.packageName == context.applicationContext.packageName }

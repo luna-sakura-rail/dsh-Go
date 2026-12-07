@@ -83,6 +83,7 @@ extension CompanionAgentScreenClassifier on CompanionAgent {
     required Map<String, Object?> context,
     CompanionScreenVisionRoute? vision,
     CompanionScreenImage? image,
+    bool peek = false,
     Future<bool> Function()? isCurrentObservation,
     void Function(String reason)? onFailure,
     void Function()? onEmptyText,
@@ -151,6 +152,7 @@ extension CompanionAgentScreenClassifier on CompanionAgent {
         '安静和正常时只在值得说、对方不忙时搭话，频率高也不用硬找话说。'
         '屏幕上有意思的事，比如游戏、视频、聊天里的梗、代码报错、购物、深夜还在刷，就在quip里主动说一句，salience给高些；'
         '像在旁边一起看的朋友，用你自己的口吻，可以吐槽、调侃、关心。实在没什么可说时quip为空。'
+        '${peek ? '对方刚主动点了「瞄眼屏幕」叫你看一眼，请针对画面里正在看的帖子、评论或最具体的细节自然吐槽或接话一句，不要把quip留空，salience给0.9。' : ''}'
         '说具体的，点名屏幕上的一个细节，别只说“在看视频呀”。saw写这句针对的人名、标题、台词、数字或画面，不猜看不到的内容。'
         'your_recent_screen_lines里的answered表示对方随后接过话；连着几句没接，就换个说法或自言自语，别一直提问。'
         '相关的共同回忆可以接你们聊过的旧梗，合适时自然提一句，不必每次都提；不合画面就不用。'

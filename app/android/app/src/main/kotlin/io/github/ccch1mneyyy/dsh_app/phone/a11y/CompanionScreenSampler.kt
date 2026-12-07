@@ -25,7 +25,7 @@ internal class CompanionScreenSampler(private val service: PhoneA11yService, ove
     fun close() { closed = true; pending = null; shooter.close() }
 
     fun sample(control: PhoneControl, excluded: Set<String>, current: () -> Boolean,
-               sampleId: String, image: Boolean = false): Map<String, Any?> {
+               sampleId: String, image: Boolean = false, force: Boolean = false): Map<String, Any?> {
         pending = null
         fun live() = !closed && current() && PhoneA11yService.instance === service && !control.isLocked()
         if (!live()) return skipped("inactive")
@@ -56,7 +56,7 @@ internal class CompanionScreenSampler(private val service: PhoneA11yService, ove
                 localTextPrivacyAllowed = readLocal || imageQualified,
                 localTextCancelled = { !live() || ocr.enabledEpoch() != epoch },
                 frameWanted = { grid ->
-                    due = changes.changed(grid, SystemClock.uptimeMillis(), textChanged)
+                    due = force || changes.changed(grid, SystemClock.uptimeMillis(), textChanged)
                     due && (readLocal || imageQualified)
                 })
             if (!live() || shot.secure || shot.error != null || shot.luminanceGrid == null) return skipped("capture_unavailable")

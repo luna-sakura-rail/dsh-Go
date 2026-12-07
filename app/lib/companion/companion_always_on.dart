@@ -234,6 +234,11 @@ class CompanionAlwaysOnOwner {
       final accepted = await submit(text, fromFloat: true);
       return {'sent': accepted, if (!accepted || generation != _generation) 'problem': appL10n.companionFloatCheckTurn};
     }
+    if (call.method == 'companionScreenPeek') {
+      if (!active) return const {'ok': false, 'reason': 'inactive'};
+      _hush();
+      return _screen.peekNow();
+    }
     return null;
   }
 

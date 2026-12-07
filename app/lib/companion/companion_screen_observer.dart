@@ -341,8 +341,8 @@ class CompanionScreenObserver {
     _visionStatus(_visionFailures > 1 ? 'failed' : 'available');
   }
 
-  Future<CompanionScreenVisionRoute?> _refreshVision() async {
-    if (_disposed || _inactive || _captureRetry != null) return null;
+  Future<CompanionScreenVisionRoute?> _refreshVision({bool force = false}) async {
+    if (_disposed || (!force && (_inactive || _captureRetry != null))) return null;
     final settings = state.value;
     final generation = _generation;
     if (settings['vision_enabled'] != true) {
@@ -608,6 +608,170 @@ class CompanionScreenObserver {
     // treating a failed capture as a completed glance or a spoken line.
     _captureRetrySeconds = (_captureRetrySeconds * 2).clamp(4, 30).toInt();
     _captureRetry = Timer(Duration(seconds: _captureRetrySeconds), () => _captureRetry = null);
+  }
+
+  /// Explicit user-triggered 「瞄眼屏幕」 from the floating companion card:
+  /// forces an immediate capture on the chosen mode (Vision or OCR saver),
+  /// bypasses unchanged/cooldown gates while preserving all privacy checks,
+  /// and streams her commentary straight into the open floating chat card.
+  Future<Map<String, Object?>> peekNow() async {
+    if (_disposed || !_active || state.value['resident_active'] != true) {
+      return const {'ok': false, 'reason': 'inactive'};
+    }
+    if (agent.running) {
+      return const {'ok': false, 'reason': 'busy'};
+    }
+    // Cancel any in-flight periodic observation so the manual peek takes priority.
+    _cancel();
+    _sampling = true;
+    final generation = _generation;
+    String? sampledToken;
+    String? sampledPackage;
+    String? outcome;
+    bool peekLive() => _active && !_disposed && state.value['resident_active'] == true && generation == _generation;
+    Future<bool> peekValid(String sample) async {
+      if (!peekLive()) return false;
+      final value = await _channel.invokeMapMethod<String, Object?>('companionScreenSample', {'validate': sample});
+      return peekLive() && value?['status'] == 'valid';
+    }
+
+    try {
+      final vision = await _refreshVision(force: true);
+      if (!peekLive() || agent.running || (vision != null && !vision.isCurrent())) {
+        return const {'ok': false, 'reason': 'cancelled'};
+      }
+      final useImage = vision?.available == true;
+      final sample = await _channel.invokeMapMethod<String, Object?>('companionScreenSample', {
+        'force': true,
+        'image': useImage,
+        if (useImage) 'generation': state.value['generation'],
+      });
+      if (!peekLive()) return const {'ok': false, 'reason': 'cancelled'};
+      final status = sample?['status'];
+      if (status != 'observed') {
+        if (status is String && (status == 'projection_required' || status == 'usage_access_required')) {
+          if (_enabled) await _noteFailure('permission_required', generation);
+          return {'ok': false, 'reason': status};
+        }
+        return {'ok': false, 'reason': status is String ? status : 'capture_unavailable'};
+      }
+      final token = sample!['sample_id'];
+      final app = sample['package_name'];
+      final observedAt = sample['observed_at_ms'];
+      final captureMethod = sample['capture_method'];
+      if (token is! String ||
+          sample['text'] is! String ||
+          app is! String ||
+          app.isEmpty ||
+          observedAt is! int ||
+          !const {'tree', 'ocr'}.contains(captureMethod)) {
+        return const {'ok': false, 'reason': 'capture_unavailable'};
+      }
+      sampledToken = token;
+      sampledPackage = app;
+      _inFlightSample = token;
+      final image = useImage ? CompanionScreenImage.fromNative(sample['image']) : null;
+      final context = <String, Object?>{
+        'type': 'screen_observation',
+        'frequency': _pace.frequency,
+        'observed_at_ms': observedAt,
+        'package_name': app,
+        'app_label': sample['app_label'],
+        'window_title': sample['window_title'],
+        'capture_method': captureMethod,
+        'text': sample['text'],
+        'element_texts': sample['element_texts'],
+        'peek': true,
+      };
+      String? failure;
+      final classification = await agent.classifyScreen(
+        context: context,
+        vision: image == null ? null : vision,
+        image: image,
+        peek: true,
+        isCurrentObservation: () => peekValid(token),
+        onFailure: (reason) {
+          failure = reason;
+        },
+      );
+      if (classification == null) {
+        if (failure case final reason?) {
+          if (_enabled) await _noteFailure(reason, generation);
+          return {'ok': false, 'reason': reason};
+        }
+        return const {'ok': false, 'reason': 'request_failed'};
+      }
+      final reading = CompanionScreenReading.parse(classification.reading);
+      if (reading == null) {
+        if (_enabled) await _noteFailure('request_failed', generation);
+        return const {'ok': false, 'reason': 'request_failed'};
+      }
+      if (!await peekValid(token)) {
+        return const {'ok': false, 'reason': 'stale'};
+      }
+      final quip = reading.quip.isNotEmpty
+          ? reading.quip
+          : (reading.saw.isNotEmpty ? '刚瞄到「${reading.saw}」，挺有意思的。' : '');
+      if (quip.isEmpty) {
+        return const {'ok': false, 'reason': 'request_failed'};
+      }
+      await _channel.invokeMethod<Object?>('companionScreenState', {
+        'op': 'note',
+        'scene': reading.scene,
+        'generation': state.value['generation'],
+      }).then(_stateReply());
+      if (!peekLive() || agent.running) {
+        return const {'ok': false, 'reason': 'cancelled'};
+      }
+      final shown = await agent.presentScreenQuip(
+        text: quip,
+        emotion: reading.emotion,
+        observedAtMs: observedAt,
+        sampleId: token,
+        source: classification.source,
+        app: context['app_label'] as String?,
+        saw: reading.saw,
+        scene: reading.scene,
+        onShown: (text) {
+          outcome = 'shown';
+          _pace.shown(agent.screenElapsedMs, reading, quip: false, text: text);
+        },
+      );
+      if (!shown) {
+        if (await peekValid(token)) outcome = 'skipped';
+        return const {'ok': false, 'reason': 'presentation_unavailable'};
+      }
+      return {
+        'ok': true,
+        'mode': image != null ? 'vision' : 'ocr',
+        'emotion': reading.emotion,
+      };
+    } on Object {
+      return const {'ok': false, 'reason': 'request_failed'};
+    } finally {
+      if (sampledToken != null &&
+          (outcome == 'shown' || (outcome == 'skipped' && peekLive()))) {
+        if (outcome == 'shown') {
+          _pace.cheapStarted(agent.screenElapsedMs);
+          _lastReadPackage = sampledPackage;
+        }
+        try {
+          final accept = _stateReply();
+          final receipt = await _channel.invokeMapMethod<String, Object?>('companionScreenState', {
+            'op': 'finish',
+            'sample_id': sampledToken,
+            'outcome': outcome,
+          });
+          accept(receipt);
+        } on Object {
+          // A failed native acknowledgement cannot erase a line already shown.
+        }
+      }
+      if (generation == _generation) {
+        _inFlightSample = null;
+        _sampling = false;
+      }
+    }
   }
 
   Future<void> _tick() async {

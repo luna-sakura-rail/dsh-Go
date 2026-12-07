@@ -6,6 +6,7 @@ import android.animation.ValueAnimator
 import android.annotation.SuppressLint
 import android.content.Context
 import android.content.res.ColorStateList
+import android.content.res.Configuration
 import android.graphics.Canvas
 import android.graphics.Paint
 import android.graphics.Typeface
@@ -26,6 +27,7 @@ import android.view.animation.LinearInterpolator
 import android.view.inputmethod.EditorInfo
 import android.widget.EditText
 import android.widget.FrameLayout
+import android.widget.HorizontalScrollView
 import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ScrollView
@@ -151,9 +153,30 @@ internal class AskBarView(
 
         /** 去小屋, on her chat. */
         fun onOpenRoom()
+        /** Fold card back into floating bubble mode while keeping screen watching alive. */
+        fun onBubbleMode() {}
+        /** Manually peek at the screen right now and comment on it. */
+        fun onPeekScreen() {}
+        /** Toggle continuous live browse-along screen watching (陪刷中). */
+        fun onToggleWatch() {}
+        /** Toggle between Vision mode (screenshots) and token-saving OCR mode. */
+        fun onToggleVision() {}
+        /** Toggle playful edge-roaming animation (跑屏互动). */
+        fun onToggleRoam() {}
+        /** Trigger local soap-bubble burst animation (吹泡泡). */
+        fun onBlowBubbles() {}
     }
 
+    private class MessageRow(context: Context, val bubble: TextView, val badge: TextView) : LinearLayout(context)
+
     private val palette = OverlayPalette.of(context)
+    private val night = context.resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK == Configuration.UI_MODE_NIGHT_YES
+    private val warmFill = if (night) 0xFFF09A5E.toInt() else 0xFFE67E3A.toInt()
+    private val warmInk = if (night) 0xFF281608.toInt() else 0xFFFFFFFF.toInt()
+    private val warmSoftFill = if (night) 0xFF3E2D22.toInt() else 0xFFFCE9DA.toInt()
+    private val warmSoftInk = if (night) 0xFFF6C296.toInt() else 0xFFA24B16.toInt()
+    private val ocrFill = if (night) 0xFF243B3A.toInt() else 0xFFE2F3F0.toInt()
+    private val ocrInk = if (night) 0xFFA4E0D8.toInt() else 0xFF1A5E56.toInt()
     private val card = BubbleBackground(
         palette,
         radius = context.dp(22f).toFloat(),
@@ -166,11 +189,24 @@ internal class AskBarView(
     /** The room round the card for its shadow, on every side: the window is this much larger. */
     val shadePx: Int get() = card.shade.toInt()
 
+    private var companionGlyph = CompanionBrowsePolicy.initialGlyph(null)
+    private var browseState = CompanionBrowseState()
+
+    private val avatarBadge = TextView(context).apply {
+        text = companionGlyph
+        textSize = 14f
+        gravity = Gravity.CENTER
+        typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+        setTextColor(warmInk)
+        background = circle(warmFill)
+        visibility = if (companion) VISIBLE else GONE
+    }
     private val target = TextView(context).apply {
         if (companion) {
             textSize = 15f
             setTextColor(palette.ink)
             typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+            maxWidth = context.dp(110f)
         } else {
             textSize = 12f
             setTextColor(palette.muted)
@@ -178,13 +214,74 @@ internal class AskBarView(
         maxLines = 1
         ellipsize = TextUtils.TruncateAt.END
     }
+    private val emotionTag = TextView(context).apply {
+        textSize = 10.5f
+        gravity = Gravity.CENTER
+        setTextColor(warmSoftInk)
+        setPadding(context.dp(7f), context.dp(2f), context.dp(7f), context.dp(2f))
+        background = GradientDrawable().apply { cornerRadius = context.dp(10f).toFloat(); setColor(warmSoftFill) }
+        visibility = if (companion) VISIBLE else GONE
+    }
+    private val subtitleView = TextView(context).apply {
+        text = AppStrings.get(context, R.string.pet_companion_subtitle)
+        textSize = 11f
+        setTextColor(palette.muted)
+        maxLines = 1
+        ellipsize = TextUtils.TruncateAt.END
+        visibility = if (companion) VISIBLE else GONE
+    }
     private val switch = pill(AppStrings.get(context, R.string.pet_new_chat)) { listener.onSwitch() }.apply {
         visibility = GONE
+    }
+    private val bubbleModeBtn = pill(AppStrings.get(context, R.string.pet_companion_bubble_mode)) {
+        listener.onBubbleMode()
+    }.apply {
+        visibility = if (companion) VISIBLE else GONE
+        setTextColor(palette.ink)
+        background = GradientDrawable().apply {
+            cornerRadius = context.dp(14f).toFloat()
+            setColor(palette.field)
+        }
     }
     private val room = pill(AppStrings.get(context, R.string.pet_wheel_room)) { listener.onOpenRoom() }.apply {
         visibility = if (companion) VISIBLE else GONE
         setTextColor(palette.onTonal)
         background = GradientDrawable().apply { cornerRadius = context.dp(14f).toFloat(); setColor(palette.tonal) }
+    }
+    private val closeBtn = TextView(context).apply {
+        text = "×"
+        contentDescription = AppStrings.get(context, R.string.pet_companion_close)
+        textSize = 16f
+        gravity = Gravity.CENTER
+        setTextColor(palette.muted)
+        background = circle(palette.field)
+        isClickable = true
+        isFocusable = false
+        visibility = if (companion) VISIBLE else GONE
+        setOnClickListener { listener.onClose() }
+    }
+
+    // Companion browse-along quick action chips (above input row).
+    private val peekChip = chip(AppStrings.get(context, R.string.pet_companion_peek)) { listener.onPeekScreen() }
+    private val watchChip = chip(AppStrings.get(context, R.string.pet_companion_watch_chip)) { listener.onToggleWatch() }
+    private val modeChip = chip(AppStrings.get(context, R.string.pet_companion_mode_ocr)) { listener.onToggleVision() }
+    private val roamChip = chip(AppStrings.get(context, R.string.pet_companion_roam_chip)) { listener.onToggleRoam() }
+    private val bubblesChip = chip(AppStrings.get(context, R.string.pet_companion_bubbles_chip)) { listener.onBlowBubbles() }
+    private val chipRow = HorizontalScrollView(context).apply {
+        isHorizontalScrollBarEnabled = false
+        overScrollMode = OVER_SCROLL_NEVER
+        visibility = if (companion) VISIBLE else GONE
+        val strip = LinearLayout(context).apply {
+            orientation = HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            val gap = context.dp(6f)
+            listOf(peekChip, watchChip, modeChip, roamChip, bubblesChip).forEachIndexed { idx, view ->
+                addView(view, LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT).apply {
+                    if (idx > 0) marginStart = gap
+                })
+            }
+        }
+        addView(strip, FrameLayout.LayoutParams(FrameLayout.LayoutParams.WRAP_CONTENT, FrameLayout.LayoutParams.WRAP_CONTENT))
     }
     val input: EditText = object : EditText(context) {
         // Back with the keyboard up closes the bar at once, as phone control's input does.
@@ -261,17 +358,45 @@ internal class AskBarView(
         setPadding(s + pad, s + context.dp(if (companion) 12f else 10f), s + pad, s + pad)
         background = card
         val head = LinearLayout(context).apply { orientation = HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
-        head.addView(target, LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f))
-        head.addView(switch, LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT).apply { marginStart = context.dp(8f) })
-        head.addView(room, LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT).apply { marginStart = context.dp(8f) })
-        addView(head, LayoutParams(LayoutParams.MATCH_PARENT, context.dp(if (companion) 32f else 28f)))
+        if (companion) {
+            val avSize = context.dp(32f)
+            head.addView(avatarBadge, LayoutParams(avSize, avSize).apply { marginEnd = context.dp(8f) })
+            val titleStack = LinearLayout(context).apply { orientation = VERTICAL }
+            val nameRow = LinearLayout(context).apply { orientation = HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
+            nameRow.addView(target, LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT))
+            nameRow.addView(emotionTag, LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT).apply {
+                marginStart = context.dp(6f)
+            })
+            titleStack.addView(nameRow, LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT))
+            titleStack.addView(subtitleView, LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT).apply {
+                topMargin = context.dp(1f)
+            })
+            head.addView(titleStack, LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f))
+            head.addView(bubbleModeBtn, LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT).apply {
+                marginStart = context.dp(6f)
+            })
+            head.addView(room, LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT).apply {
+                marginStart = context.dp(6f)
+            })
+            val closeSize = context.dp(28f)
+            head.addView(closeBtn, LayoutParams(closeSize, closeSize).apply { marginStart = context.dp(6f) })
+            addView(head, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT))
+        } else {
+            head.addView(target, LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f))
+            head.addView(switch, LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT).apply { marginStart = context.dp(8f) })
+            head.addView(room, LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT).apply { marginStart = context.dp(8f) })
+            addView(head, LayoutParams(LayoutParams.MATCH_PARENT, context.dp(28f)))
+        }
         addView(scroll, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT).apply { topMargin = context.dp(8f) })
+        if (companion) {
+            addView(chipRow, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT).apply { topMargin = context.dp(8f) })
+        }
         val row = LinearLayout(context).apply { orientation = HORIZONTAL; gravity = Gravity.BOTTOM }
         row.addView(input, LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f))
         val size = context.dp(40f)
         row.addView(mic, LayoutParams(size, size).apply { marginStart = context.dp(8f) })
         row.addView(sendKey, LayoutParams(size, size).apply { marginStart = context.dp(8f) })
-        addView(row, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT).apply { topMargin = context.dp(if (companion) 10f else 6f) })
+        addView(row, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT).apply { topMargin = context.dp(if (companion) 8f else 6f) })
         addView(status, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT).apply { topMargin = context.dp(6f) })
         input.addTextChangedListener(object : TextWatcher {
             override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) = Unit
@@ -310,6 +435,7 @@ internal class AskBarView(
             }
         }
         setSwitch(on = false, shown = false)
+        if (companion) applyBrowseState()
         refreshKeys()
     }
 
@@ -336,10 +462,128 @@ internal class AskBarView(
         textSize = 12f
         gravity = Gravity.CENTER
         minHeight = context.dp(28f)
-        setPadding(context.dp(12f), 0, context.dp(12f), 0)
+        setPadding(context.dp(10f), 0, context.dp(10f), 0)
         isClickable = true
         isFocusable = false
         setOnClickListener { onTap() }
+    }
+
+    private fun chip(label: String, onTap: () -> Unit) = TextView(context).apply {
+        text = label
+        textSize = 11.5f
+        gravity = Gravity.CENTER
+        typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+        minHeight = context.dp(28f)
+        setPadding(context.dp(10f), context.dp(4f), context.dp(10f), context.dp(4f))
+        isClickable = true
+        isFocusable = false
+        setOnClickListener { onTap() }
+    }
+
+    private fun styleChip(view: TextView, fill: Int, ink: Int, border: Int? = null, enabled: Boolean = true) {
+        view.setTextColor(ink)
+        view.isEnabled = enabled
+        view.alpha = if (enabled) 1f else 0.65f
+        view.background = GradientDrawable().apply {
+            cornerRadius = context.dp(14f).toFloat()
+            setColor(fill)
+            if (border != null) setStroke(context.dp(1f).coerceAtLeast(1), border)
+        }
+    }
+
+    private fun emotionLabel(key: String): String = AppStrings.get(
+        context,
+        when (CompanionBrowsePolicy.normalizeEmotion(key)) {
+            "shy" -> R.string.pet_companion_emotion_shy
+            "sad" -> R.string.pet_companion_emotion_sad
+            "angry" -> R.string.pet_companion_emotion_angry
+            "surprised" -> R.string.pet_companion_emotion_surprised
+            "confused" -> R.string.pet_companion_emotion_confused
+            "smug" -> R.string.pet_companion_emotion_smug
+            "sleepy" -> R.string.pet_companion_emotion_sleepy
+            "worried" -> R.string.pet_companion_emotion_worried
+            "calm" -> R.string.pet_companion_emotion_calm
+            else -> R.string.pet_companion_emotion_happy
+        },
+    )
+
+    /** Updates the companion card's header badge, mode subtitle, and quick-action chips. */
+    fun setBrowseState(state: CompanionBrowseState) {
+        if (!companion) return
+        val wasPeeking = browseState.peeking
+        browseState = state
+        applyBrowseState()
+        if (state.peeking && !wasPeeking) {
+            followEnd = true
+            setTyping(true)
+        } else if (!state.peeking && wasPeeking && live.isEmpty()) {
+            setTyping(false)
+        }
+    }
+
+    /** Clears typing dots after a manual peek fails or ends without a new line. */
+    fun stopTypingIndicator() {
+        if (companion) setTyping(false)
+    }
+
+    private fun applyBrowseState() {
+        emotionTag.text = emotionLabel(browseState.emotion)
+        val effective = CompanionBrowsePolicy.effectiveMode(browseState)
+        subtitleView.text = AppStrings.get(
+            context,
+            when (effective) {
+                CompanionBrowseMode.VISION -> R.string.pet_companion_subtitle_vision
+                CompanionBrowseMode.OCR -> R.string.pet_companion_subtitle_ocr
+                CompanionBrowseMode.UNAVAILABLE -> R.string.pet_companion_subtitle
+            },
+        )
+        // 1. 瞄眼屏幕
+        peekChip.text = AppStrings.get(
+            context,
+            if (browseState.peeking) R.string.pet_companion_peeking else R.string.pet_companion_peek,
+        )
+        styleChip(
+            peekChip,
+            fill = if (browseState.peeking) warmSoftFill else palette.field,
+            ink = if (browseState.peeking) warmSoftInk else palette.ink,
+            border = if (browseState.peeking) warmFill else null,
+            enabled = !browseState.peeking,
+        )
+        // 2. 陪刷中 / 陪刷
+        watchChip.text = if (browseState.watching) {
+            "● ${AppStrings.get(context, R.string.pet_companion_watching_chip)}"
+        } else {
+            AppStrings.get(context, R.string.pet_companion_watch_chip)
+        }
+        styleChip(
+            watchChip,
+            fill = if (browseState.watching) warmFill else palette.field,
+            ink = if (browseState.watching) warmInk else palette.ink,
+        )
+        // 3. 视觉看屏 / 省流 OCR
+        val showVision = browseState.visionEnabled && effective == CompanionBrowseMode.VISION
+        modeChip.text = AppStrings.get(
+            context,
+            if (showVision) R.string.pet_companion_mode_vision else R.string.pet_companion_mode_ocr,
+        )
+        styleChip(
+            modeChip,
+            fill = if (showVision) palette.tonal else ocrFill,
+            ink = if (showVision) palette.onTonal else ocrInk,
+        )
+        // 4. 跑屏互动
+        roamChip.text = AppStrings.get(
+            context,
+            if (browseState.roaming) R.string.pet_companion_roaming_chip else R.string.pet_companion_roam_chip,
+        )
+        styleChip(
+            roamChip,
+            fill = if (browseState.roaming) warmSoftFill else palette.field,
+            ink = if (browseState.roaming) warmSoftInk else palette.ink,
+            border = if (browseState.roaming) warmFill else null,
+        )
+        // 5. 吹泡泡
+        styleChip(bubblesChip, fill = palette.field, ink = palette.ink)
     }
 
     private fun key(icon: Int, label: String) = ImageView(context).apply {
@@ -353,7 +597,20 @@ internal class AskBarView(
     /** The target's line, and the switch: [on] when 「新对话」 is chosen. */
     fun setTarget(line: String?, switchShown: Boolean, on: Boolean) {
         target.text = line ?: ""
+        if (companion) {
+            companionGlyph = CompanionBrowsePolicy.initialGlyph(line)
+            avatarBadge.text = companionGlyph
+            for (i in 0 until log.childCount) {
+                (log.getChildAt(i) as? MessageRow)?.badge?.text = companionGlyph
+            }
+        }
         setSwitch(on, switchShown)
+    }
+
+    private fun bubbleViewOf(child: View): TextView? = when (child) {
+        is TextView -> child
+        is MessageRow -> child.bubble
+        else -> null
     }
 
     /**
@@ -365,7 +622,7 @@ internal class AskBarView(
         val waiting = typing != null
         setTyping(false)
         val keys = live.entries.associate { (key, view) -> view to key }
-        val since = (0 until log.childCount).mapNotNull { log.getChildAt(it) as? TextView }
+        val since = (0 until log.childCount).mapNotNull { bubbleViewOf(log.getChildAt(it)) }
             .map { Triple(it.tag == true, keys[it], it.text.toString()) }
         log.removeAllViews()
         live.clear()
@@ -444,7 +701,29 @@ internal class AskBarView(
             background = shape(user)
             tag = user
         }
-        place(bubble, user, animate)
+        if (companion && !user) {
+            val badge = TextView(context).apply {
+                this.text = companionGlyph
+                textSize = 10.5f
+                gravity = Gravity.CENTER
+                typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+                setTextColor(warmInk)
+                background = circle(warmFill)
+            }
+            val row = MessageRow(context, bubble, badge).apply {
+                orientation = HORIZONTAL
+                gravity = Gravity.TOP
+                val bSize = context.dp(22f)
+                addView(badge, LayoutParams(bSize, bSize).apply {
+                    topMargin = context.dp(4f)
+                    marginEnd = context.dp(6f)
+                })
+                addView(bubble, LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT))
+            }
+            place(row, user = false, animate = animate)
+        } else {
+            place(bubble, user, animate)
+        }
         return bubble
     }
 
