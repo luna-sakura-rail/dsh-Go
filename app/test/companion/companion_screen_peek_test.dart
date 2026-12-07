@@ -19,7 +19,6 @@ import 'package:dsh_app/companion/companion_state.dart';
 import 'package:dsh_app/companion/companion_voice.dart';
 import 'package:dsh_app/pets/overlay_channel.dart';
 import 'package:dsh_app/speech/speech_settings.dart';
-import 'package:dsh_app/state/companion_agent_state.dart';
 import 'package:dsh_app/state/connection_state.dart';
 import 'package:dsh_app/state/hosts_state.dart';
 import 'package:dsh_client/dsh_client.dart';
@@ -212,6 +211,7 @@ void main() {
       final resident = container.read(provider);
       await container.read(companionModeProvider.notifier).choose(CompanionMode.light);
       resident.owner.synchronize(const CompanionAlwaysOnStatus(enabled: true, running: true, epoch: 1));
+      expect(await resident.owner.submit(''), isFalse);
       await resident.owner.screen.refresh();
       expect(resident.owner.active, isTrue);
 
@@ -324,6 +324,7 @@ void main() {
       final resident = container.read(provider);
       await container.read(companionModeProvider.notifier).choose(CompanionMode.light);
       resident.owner.synchronize(const CompanionAlwaysOnStatus(enabled: true, running: true, epoch: 1));
+      expect(await resident.owner.submit(''), isFalse);
       await resident.owner.screen.refresh();
 
       final reply = Completer<Object?>();
