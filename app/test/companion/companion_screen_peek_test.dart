@@ -12,6 +12,7 @@ import 'package:dsh_app/companion/companion_initiative.dart';
 import 'package:dsh_app/companion/companion_initiative_owner.dart';
 import 'package:dsh_app/companion/companion_local.dart';
 import 'package:dsh_app/companion/companion_memory.dart';
+import 'package:dsh_app/companion/companion_memory_worker.dart';
 import 'package:dsh_app/companion/companion_pack.dart';
 import 'package:dsh_app/companion/companion_residency.dart';
 import 'package:dsh_app/companion/companion_state.dart';
@@ -28,6 +29,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
 import 'package:shared_preferences/shared_preferences.dart';
+import 'package:sqlite3/sqlite3.dart';
 
 const _peekQuip = '这帖子把评论区全整乐了，真会整活。';
 final _nowMs = DateTime.utc(2026, 12, 7, 16, 0, 0).millisecondsSinceEpoch;
@@ -99,7 +101,12 @@ void main() {
     const widgetChannel = MethodChannel('dsh/companion_widget');
     const remindersChannel = MethodChannel('dsh/companion_reminders');
 
-    final memory = CompanionMemoryOwner(root.absolute.path);
+    final database = sqlite3.openInMemory();
+    final memory = CompanionMemoryOwner(
+      CompanionMemoryStore(database, nowMilliseconds: () => _nowMs),
+      CompanionLocal.at(root, nowMilliseconds: () => _nowMs),
+      nowMilliseconds: () => _nowMs,
+    );
     final displayed = <String>[];
     final sampleCalls = <Map<Object?, Object?>>[];
     final finishOutcomes = <String>[];
@@ -160,7 +167,8 @@ void main() {
       return null;
     });
 
-    final speaker = CompanionSpeaker(CompanionVoice(voiceChannel), () => MockClient((_) async => http.Response('', 200)), () async => root);
+    final voice = CompanionVoice(voiceChannel);
+    final speaker = CompanionSpeaker(voice, () => MockClient((_) async => http.Response('', 200)), () async => root);
     final background = CompanionLightMemoryTransport(apiKey: () => '');
     final provider = Provider<({CompanionAgent agent, CompanionAlwaysOnOwner owner})>((ref) {
       final agent = CompanionAgent(
@@ -225,7 +233,9 @@ void main() {
     } finally {
       keep.close();
       container.dispose();
-      memory.close();
+      speaker.dispose();
+      voice.dispose();
+      memory.dispose();
       for (final ch in [overlayChannel, phoneChannel, screenEvents, voiceChannel, widgetChannel, remindersChannel, CompanionResidency.channel]) {
         messenger.setMockMethodCallHandler(ch, null);
       }
@@ -244,7 +254,12 @@ void main() {
     const widgetChannel = MethodChannel('dsh/companion_widget');
     const remindersChannel = MethodChannel('dsh/companion_reminders');
 
-    final memory = CompanionMemoryOwner(root.absolute.path);
+    final database = sqlite3.openInMemory();
+    final memory = CompanionMemoryOwner(
+      CompanionMemoryStore(database, nowMilliseconds: () => _nowMs),
+      CompanionLocal.at(root, nowMilliseconds: () => _nowMs),
+      nowMilliseconds: () => _nowMs,
+    );
     var residentActive = false;
 
     messenger.setMockMethodCallHandler(overlayChannel, (call) async {
@@ -272,7 +287,8 @@ void main() {
       return null;
     });
 
-    final speaker = CompanionSpeaker(CompanionVoice(voiceChannel), () => MockClient((_) async => http.Response('', 200)), () async => root);
+    final voice = CompanionVoice(voiceChannel);
+    final speaker = CompanionSpeaker(voice, () => MockClient((_) async => http.Response('', 200)), () async => root);
     final background = CompanionLightMemoryTransport(apiKey: () => '');
     final provider = Provider<({CompanionAgent agent, CompanionAlwaysOnOwner owner})>((ref) {
       final agent = CompanionAgent(
@@ -322,7 +338,9 @@ void main() {
     } finally {
       keep.close();
       container.dispose();
-      memory.close();
+      speaker.dispose();
+      voice.dispose();
+      memory.dispose();
       for (final ch in [overlayChannel, phoneChannel, screenEvents, voiceChannel, widgetChannel, remindersChannel, CompanionResidency.channel]) {
         messenger.setMockMethodCallHandler(ch, null);
       }
