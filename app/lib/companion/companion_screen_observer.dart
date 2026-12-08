@@ -51,6 +51,7 @@ class CompanionScreenObserver {
   bool _active = false;
   bool _disposed = false;
   bool _sampling = false;
+  bool _peeking = false;
   bool _validating = false;
   bool _reducedPower = false;
   bool _inactive = false;
@@ -283,9 +284,12 @@ class CompanionScreenObserver {
         (next['resident_active'] == true && state.value['resident_active'] != true)) {
       _inactive = false;
     }
-    if (next['generation'] != state.value['generation'] ||
-        next['enabled'] != true ||
-        (next['muted_until_ms'] as num? ?? 0) > DateTime.now().millisecondsSinceEpoch) {
+    final shouldCancel = _peeking
+        ? (next['generation'] != state.value['generation'] || next['resident_active'] != true)
+        : (next['generation'] != state.value['generation'] ||
+            next['enabled'] != true ||
+            (next['muted_until_ms'] as num? ?? 0) > DateTime.now().millisecondsSinceEpoch);
+    if (shouldCancel) {
       _cancel();
     }
     final visionChanged = next['vision_enabled'] != state.value['vision_enabled'] ||
@@ -365,6 +369,7 @@ class CompanionScreenObserver {
   void _retireSample() {
     _generation++;
     _sampling = false;
+    _peeking = false;
     _validating = false;
     _inFlightSample = null;
     _emptyText = null;
@@ -624,6 +629,7 @@ class CompanionScreenObserver {
     // Cancel any in-flight periodic observation so the manual peek takes priority.
     _cancel();
     _sampling = true;
+    _peeking = true;
     final generation = _generation;
     String? sampledToken;
     String? sampledPackage;
@@ -770,6 +776,7 @@ class CompanionScreenObserver {
       if (generation == _generation) {
         _inFlightSample = null;
         _sampling = false;
+        _peeking = false;
       }
     }
   }

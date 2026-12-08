@@ -22,6 +22,7 @@ env:
   GRADLE_VERSION: 9.3.1
   TZ: Asia/Shanghai
   DSH_MAVEN_MIRRORS: 0
+  DSH_TEST_FONT_DIR: /usr/share/fonts/opentype/noto
   GRADLE_OPTS: -Xmx2560m -XX:MaxMetaspaceSize=768m -Dorg.gradle.daemon=false -Dorg.gradle.vfs.watch=false -Dorg.gradle.workers.max=2
 
 jobs:
@@ -58,10 +59,11 @@ jobs:
           "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install "ndk;$version"
           echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/$version" >> "$GITHUB_ENV"
 
-      - name: Install build dependencies
+      - name: Install build & test dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y zstd xz-utils file gpgv
+          sudo apt-get install -y zstd xz-utils file gpgv fonts-noto-cjk fonts-noto-cjk-extra
+          ls -la "$DSH_TEST_FONT_DIR"/NotoSansCJK-{Light,Regular,Bold}.ttc
 
       - name: Flutter pub get & static checks
         working-directory: app

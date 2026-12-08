@@ -134,7 +134,6 @@ void main() {
       final args = call.arguments as Map?;
       if (call.method == 'companionScreenState') {
         final op = args?['op'];
-        if (op == 'cost') return null;
         if (op == 'resident') residentActive = args?['active'] == true;
         if (op == 'finish') {
           finishOutcomes.add(args?['outcome'] as String? ?? '');
@@ -222,7 +221,7 @@ void main() {
         (data) => reply.complete(data == null ? null : overlayChannel.codec.decodeEnvelope(data)),
       );
       final result = (await reply.future.timeout(const Duration(seconds: 5)))! as Map;
-      expect(result['ok'], isTrue);
+      expect(result['ok'], isTrue, reason: 'result was $result');
       expect(result['mode'], 'ocr');
       expect(result['emotion'], 'happy');
       expect(sampleCalls, hasLength(1));
